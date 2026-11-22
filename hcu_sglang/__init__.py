@@ -84,6 +84,8 @@ def register() -> None:
     server_args_hooks.register()
     speculative_compat.register_hooks()
     multimodal_processor.register_hooks()
+    from hcu_sglang.multimodal.dsv41 import epd
+    epd.register_hooks()
     batch_overlap.register_hooks()
     quick_all_reduce.register_hooks()
     distributed.register_hooks()

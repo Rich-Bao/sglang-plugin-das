@@ -2422,3 +2422,125 @@ HCU CP 容量断言改用已有 CPU 长度/interleave 元数据；原生 produce
 本次实际结果：L0、导览 build/check 和差异检查通过；CI v2.0.13 同版本原生五项扫描在隔离 Git tree 上均为 0 blocker，原合规阻断 2→0，保留第三方归属/生成 catalog 的 38 项非阻断提示供人工复核。未创建提交、修改分支引用或暂存区；线上 Actions 要在后续提交推送后才能给出最终状态。
 
 两个现有 runtime 文件实际运行共 14 项：13 个 CPU 用例通过，1 个 GPU 用例保持原 opt-in 跳过。另 4 项缺模型挂载/包路径迁移回归执行完整原/新测试方法，确认原版失败、修复版通过；fixture 与真实 quantization_config 逐值同、运行时两文件 AST 同。该 DTK 环境的 provider 导入需要真实设备元数据；隐藏设备的两次入口都在用例前失败并完整保留，不能称为 GPU-free 导入通过。成功入口显式关闭 GPU 数值测试，路径回归结束 torch.cuda.is_initialized=False。已有 torch/library.py 退出 weakref 清理告警保留，实际测试断言与子进程退出码均成功，不归于本次 SPDX/路径修复。没有新增模型、精度、性能或 profiler 任务。
+
+## 2026-11-16 接入 DSV4.1-Flash CT W4A8 的 DeepEP EP/DP 路由
+
+- 基线：SGLang `baa9befa`（v0.5.22）、plugin `81315b2`、adapter-das `766879b`。来源对照 `sglang-das` `6122bbbe`（分支 `feat/20260920_deepseek-v4.1`，工作树脏，脏改动不纳入本轮；逐文件 blob 见 W4A8 Decode 迁移分析）。
+- 问题：`HCUW4A8Int8DeepEPMoEMethod` 在本仓已存在，但改动前全仓**只有类定义一处引用**，没有任何路由选中它，`DeepEPMoE.run_moe_core` 也不会进入 HIPC core。DeepSeek-V4.1-Flash-Channel-INT4-w4a8 是原生 compressed-tensors `pack-quantized` 检查点，上游 v0.5.22 把 INT4 通道权重 + 动态 per-token INT8 激活解析到 CUTLASS W4AFP8（HIP 无核）；且该检查点的 `config_groups` 使用 regex targets（无 `"Linear"` 键）、专家投影名为 `w1`/`w3`/`w2`（非 `gate_proj`/`up_proj`/`down_proj`），取 unfused 投影 scheme 先抛 ValueError。
+- 范围：新增 [CT W4A8 路由](../hcu_sglang/layers/quantization/compressed_w4a8_int8_moe.py)，以 AROUND 挂 `CompressedTensorsConfig.get_quant_method`。仅当 HCU + `moe_runner_backend=deep_gemm` + `moe_a2a_backend=deepep` + `pack-quantized`，且三投影共享 scheme 通过宿主 `_is_dynamic_token_w4a8` 加 INT4-channel / INT 激活 / 对称 / 无 actorder 判据时返回 `HCUW4A8Int8DeepEPMoEMethod`；其余一律委托 `original`。V4.1 别名仅在 stock 投影名查找失败且检查点同时满足 `ignore` 含 `engram`、regex target 含 `w[123]` 时启用。
+- 官方已有能力一律调用不复制：`_is_dynamic_token_w4a8`、`_add_fused_moe_to_target_scheme_map`、`get_scheme_dict` 在固定官方 `baa9befa` 的 `compressed_tensors.py`（blob `9950075c4bc8`，由 `plans/sglang-das-execution.json` 的 `official_oid` 取出核对）中分别位于第 430 / 256 / 1131 行，其中 `_is_dynamic_token_w4a8` 与 DAS 版逐字节相同。本仓只实现官方没有的 V4.1 检查点识别与投影名别名回退。宿主谓词按 `QuantizationStrategy.<X>.value` 字符串形态比较，而来源内联门控比较裸枚举；本仓对宿主不读的 `type`/`strategy`/`actorder`/`input.symmetric` 按归一名判断，原生枚举形态下宿主谓词返回 False 则不接管、回落宿主解析。
+- MegaMoE 与 TP-MoE 的 CT W4A8 不在本轮路由内（MegaMoE 自行解析权重且为 prefill-only），行为与改动前一致。
+- `HCUW4A8Int8DeepEPMoEMethod.process_weights_after_loading` 在打包出 HIPC 布局后复用 [configure_hipc](../hcu_sglang/layers/moe/deepep_w4a8.py)，让 `run_moe_core` 的 `_hcu_slimquant_w4a8_hipc` / `_hcu_slimquant_w4a8_contiguous_hipc` 门控生效，并由其在既有 dispatcher 配置之上合并 masked/contiguous 键；mode/groupgemm/quant_type ABI/激活前置条件沿用该函数的既有校验。
+- 同时修正 masked core 三处与来源不一致：auto 模式下改读 `w13_weight_low_latency` / `w2_weight_low_latency`（原先固定读 normal 布局权重）；GEMM2 前按 `w4a8_ll_padded_intermediate_size` 补 128 对齐 padding，宽于打包宽度时响亮报错；补齐 scale 形状、`masked_m` dtype/shape、device 一致与 contiguous 断言。contiguous core 按 `w4a8_padded_intermediate_size` 作同样的 padding 处理。
+- 本地验证：新增 [路由离线回归](../tests/test_compressed_w4a8_routing.py) 19 项通过（不依赖 torch/sglang，覆盖 enum 与字符串两形态、W4A8/W4A16/W8A8/非对称/静态激活的拒绝、dsv41 检查点识别与否、别名回退与 stock 优先、投影不一致拒绝、ignored 层返回 None）。[runtime 回归](../tests/runtime/deepep_w4a8.py) 新增 low-latency 权重选择、padding、过宽拒绝与元数据校验四项。L0 门禁 611 Python 文件 + 8 Skill 零错误；Python AST、导览重建与 `--check` 通过。
+- **未验证项**：本轮环境无 torch、无 sglang、无 HCU 设备，新增 runtime 回归与现有 `tests/runtime/*` 均**未执行**；未做真实检查点加载、权重 nibble/scale 对拍、两段 GEMM 数值对拍、Graph capture/replay、EP8/DP8 服务启动与生成、精度与性能。deepgemm W4A8 HIPC 内核在 [2026-11-10 两条记录](hcu-sglang-development.md#2026-11-10-接入-slimquant-w4a8-deepep-masked-hipc) 中于 `gfx936` 单卡仍报 `no kernel image is available` / `W4A8 WASP kernel launch failed`，该内核阻塞未因本轮解除。auto 模式下 `contiguous_hipc=0` 与 `masked_hipc=1` 混配时 normal dispatch 仍走 `apply_ep` Marlin 回退，未覆盖。
+
+## 2026-11-18 DSV4.1 Flash EPD 首版实施
+
+本条记录本轮 Encode/Prefill/Decode 分离迁移的实际改动、验证和未验证项；保留前文全部历史记录，追加在文件末尾。主要使用 [hcu-plugin-dev](../skills/hcu-plugin-dev/SKILL.md)，详细契约与验收边界见 EPD 迁移分析 §9。
+
+### 固定来源与改动范围
+
+- 官方 SGLang `baa9befa381511cd4d56f83980951e5a45fffc6d`（v0.5.22），DAS `b7a1eb6a751637249458ba697206a3c215baa1e9`，adapter-das `bcec3e046cb5835410d0c8ab5503acbfdf0a3e9c`，plugin 基线 `5f285d04de871efae819dbe3cfb0bf2b3a698a21`。逐文件来源、哈希和有意差异见 [EPD 来源清单](../plans/dsv41-epd-source.json)。未修改官方 Python 文件，未运行时导入 DAS；adapter 工作树未修改。
+- 在 [模型构造与执行](../hcu_sglang/models/deepseek/current_v4/execution/core.py) 及 [causal LM hooks](../hcu_sglang/models/deepseek/deepseek_v4/hooks/causal_lm.py) 区分 E/P/纯文本角色与权重加载：E 不构造 LM/head，不执行 LM 预热或 DSPARK；P 保留 VL、Engram 和 bias 语义。当前准入 E=TP1、E/P=PP1，非法组合提前拒绝。
+- 新增 `hcu_sglang/multimodal/dsv41/{config,encoder,processor,epd}.py`，接入架构名与 processor，复用官方 patchify、完整 start/rows/newline/end span；P 重建 grid/offset，混合 batch 按官方请求索引 split/scatter，保留 scheduler hash IDs。[padding](../hcu_sglang/models/deepseek/current_v4/execution/mm_padding.py) 改用官方 item 的 `set_pad_value`/`pad_value`。
+- 新增 [encoder pool](../hcu_sglang/disagg/encoder_pool.py)：lease 绑定 item 的非序列化属性，按流记录事件，最后 chunk 消费后 D2H，事件完成后归还池；覆盖 GC、重建容器、abort、重复释放及分配等待。新增 [错误链路](../hcu_sglang/disagg/encoder_errors.py) 和 [固定版本方法](../hcu_sglang/disagg/encoder_error_methods.py)，贯通 pipeline、DP worker、metadata、HTTP、receiver，并同步 FastAPI route endpoint/dependant。
+- 新增 [CP 接缝](../hcu_sglang/multimodal/dsv41/cp.py)：shard 前构造全局 embedding 与模型 IDs，递归 gather hidden，复用已有 logits 收尾；多模态 V4.1 prefill 拒绝 Graph replay。[staging](../hcu_sglang/mem_cache/cp_cache_layer_split/staging.py) 修正越界与未映射页处理。
+- 顶层注册及 [Hook 合同](../tests/contracts/hcu_source_alignment_targets.json) 新增 24 个目标（18 个 EPD/错误/receiver 目标、6 个既有模型方法），直接附加 helper 和实例 `prepare_cp_inputs` 单列。未引入固定官方没有的 `encoder_part_routes` 模式，未复制最新 packed ViT/Graph provider，未补齐前述 W4A8 decode 路由缺口。
+
+### 2026-11-18 实际验证
+
+以下是迁移实施时的验证结果，不作为后续文档整理时重新运行的证据。完整日志保存在 ignored `artifacts/dsv41-epd-implementation-20261118/`。
+
+- [EPD CPU 回归](../tests/runtime/dsv41_epd_cpu.py) 19/19 通过：Windows/Python 3.12、Torch `2.15.0+cpu`、msgspec `0.22.0`、FastAPI `0.163.2`；使用固定官方容器、allocator、split/scatter、图像预处理与 HookRegistry，昂贵计算使用边界夹具。18 个 EPD 目标和 causal LM 14 个方法分别 apply 并调用宿主实例，尚不代表完整 entry point 在宿主环境加载通过。
+- 修复前反例已复现：原 padding 访问不存在的 `padding_sequence`；原外层容器 GC 后过早复用仍由 item 持有的 slot；原 metadata publish 丢失 `error_code`。当前 CPU 用例覆盖对应修复。
+- 运行时包结构、轻量启动与 spawn 回归 6/6 通过。全量 unittest 运行 132 项，5 failures、7 errors、13 skipped；只读导出的原 HEAD 复跑后失败/错误集合相同，涉及系统 Python 缺 torch、Windows 符号链接权限、JIT 审计、POSIX mode 和路径/台账工具，不能宣称全仓测试通过。
+- L0 完成 655 个 Python 文件、8 个 Skill 的检查，仅报告前述历史记录中两个缺失文件链接：`compressed_w4a8_int8_moe.py`、`test_compressed_w4a8_routing.py`。保留历史原文，不为消除链接错误删除记录。
+- 官方 25 份快照及 DAS 7 个来源文件 SHA-256 核验通过；导览 build/`--check`、`git diff --check` 及当时最终 232 处文档相对链接/锚点检查通过。浏览器访问主机不可用、原生窗口未取得可验收页面，实际截图、搜索/跳转交互与窄屏布局未验证。
+
+### 两仓组合与未验证项
+
+adapter 负责已有 V41→V4 模型别名、host pointer 和平台/算子兼容，plugin 负责模型角色、processor、pool、错误链路及 CP 策略。最低已审阅组合为上述官方、adapter 和 plugin 工作树；完整两仓加载顺序、配置与停用后的有效基线仍需单独验证。首轮设备配方为 E=TP1、P=language-only/CP1/eager、D=普通 decode，adapter 在宿主首次 import 前加载，随后启用 `SGLANG_PLUGINS=hcu`。
+
+未验证完整宿主 import、真实 ViT/权重与 Engram、HCU/RDMA、E→P 字节、多流事件和 D2H、取消/断线/长期 pool、三角色服务和真实生成、精度与性能；CP8、PD hidden、DSPARK、bounded replay、packed ViT Graph 及 W4A8 组合均保持 pending。M1/M2 源码接入记 implemented，设备服务验收 pending；M3 仅完成 CP/staging 边界代码，M4 性能批次 pending。本轮未提交或推送，后续验收不以本条 CPU 结果代替设备证据。
+
+## 2026-11-19 DSV4.1 Flash EPD 两仓启动脚本与使用指南
+
+- 范围：新增 两仓启动指南 和 `examples/deepseek_v41_epd/` 的配置模板、E/P/D/Router 脚本、共享启动逻辑及预检；同步安装、文档导航与 `hcu-plugin-install` Skill。本轮未改运行时实现和 adapter；保留前文全部记录，仅在末尾追加本条，未提交或推送。
+- 配方：完整官方 `baa9befa` + adapter + 当前 plugin 工作树；adapter 在首次 import 前加载，plugin 经 `SGLANG_PLUGINS=hcu` 启用，服务使用 `python -m hcu_sglang`。E=TP1/PP1，P/D=CP1/PP1/eager、无投机，P 显式指定 E URL；E→P 可配 ZMQ/Mooncake，P→D 固定 Mooncake；Router 单独运行并登记 P/D 的 HTTP 与 KV bootstrap。当前缺失 CT W4A8 路由时 P/D 预检拒绝启动。
+- 实际检查：5 份 Bash 脚本语法、四角色 dry-run、含空格路径/JSON 参数、覆盖继承的 DAS 搜索路径、不同 bootstrap 端口、非法 backend 拒绝、Mooncake HCA 与尾部参数透传通过；shell shim 证明四角色先预检再启动且预检失败阻止服务执行。固定官方 Router 的真实 argparse/配置校验通过，模型脚本参数与固定官方字段逐项匹配；这些不是完整宿主 import 或模型运行。
+- 实际门禁：全量 unittest 132 项，5 failures、7 errors、13 skipped，与已保存原 HEAD 基线的失败/错误集合相同；L0 检查 656 个 Python 文件和 8 个 Skill，仅报告前文两个既有缺失文件链接。安装 Skill validator 通过（PyYAML 安装在本轮 ignored 临时目录，不修改系统环境）。新增指南/安装/Skill/示例的 30 处相对链接与锚点检查、文档 fence、导览导航解析、build/`--check` 和差异检查通过。
+- 未验证项：当前为 Windows 离线检查，无 HCU/DTK 模型服务，未执行实际预检的设备/宿主导入分支、完整 Hook 加载、真实 ViT/权重、ZMQ/Mooncake/RDMA、E→P embedding、P→D KV、图像生成或精度性能。浏览器访问主机仍报不可用，实际截图、交互与窄屏布局未验；不以链接或解析检查代替。脚本存在不等于部署已通过，CP8/DSPARK/Graph/W4A8 组合仍需独立验收。
+
+本轮本地证据：ignored `artifacts/dsv41-epd-launch-20261119/`，含固定官方来源快照/哈希、dry-run、shell/CLI 检查、L0、unittest 与基线比较、Skill validator 和文档检查；不改写旧验证日志。
+
+## 2026-11-19 EPD 语言角色与 TP8/DP8/EP8 启动条件复核
+
+- 纠正前两条记录的判断：历史文件名 `compressed_w4a8_int8_moe.py` 不存在，不能推出 CT W4A8 路由功能缺失。当前 [compressed_w4a8.py](../hcu_sglang/layers/quantization/compressed_w4a8.py) 已由量化聚合入口注册初始化与 `get_quant_method` Hook，选择 `slimquant_w4a8_marlin.py` 的 `HCUW4A8Int8DeepEPMoEMethod`；当前回归入口为 `tests/runtime/compressed_w4a8.py` 和 `compressed_w4a8_loader.py`。本次只做源码核对，未执行这两份依赖完整宿主的 runtime 回归。
+- 修改范围：EPD `preflight.py` 改查实际路由和权重方法模块，修复旧文件名检查对 W4A8 P/D 的误拦；启动指南 §3.1 补 attention DP8 / EP8 的 Decode 候选参数、HIPC 依赖和语言角色说明，同步迁移分析、安装、阅读指南、示例与安装 Skill。本轮未改 adapter 或模型/量化运行时代码，未提交或推送。
+- 角色结论：P 用 `--language-only --disaggregation-mode prefill` 接收 E embedding，D 用 `--disaggregation-mode decode` 且构造模型时关闭视觉塔。两端均不加载 ViT；P 仍保留多模态 span/VL/Engram 处理，不能用 `--language-model-only` 替换。模板默认只有 TP8，TP8/attention-DP8/EP8 与 W4A8 EPD 的组合仍为待设备验收。
+- 实际检查：修复前复现路由与权重方法均存在、预检条件仍为 false；修复后模块存在/缺失、encoder/其他量化旁路、5 份 Bash 语法与四角色 dry-run 共 13 项检查通过。117 处相对链接/锚点、文档 fence、安装 Skill validator 通过；导览重建、`--check` 与差异检查通过。
+- 实际门禁：L0 检查 656 个 Python 文件与 8 个 Skill，仅报告历史原文中的两个失效链接；全量 unittest 132 项，5 failures、7 errors、13 skipped，失败/错误测试名称与上轮保存日志一致。保留前文所有字节，只在 EOF 追加本条；不为消除门禁错误改写他人历史记录。
+- 未验证项：Windows 本机无 HCU 服务，未执行完整宿主加载、真实权重/内核、DeepEP INT8 ABI、Mooncake KV、EPD 图像生成与 TP8/DP8/EP8 精度性能；实际 `preflight.main` 未运行。浏览器访问主机报不可用，导览截图、交互与窄屏验收未完成。证据保存在 ignored `artifacts/dsv41-epd-readiness-20261119/`，本次检查不外推成设备服务已通过。
+
+## 2026-11-19 EPD 启动脚本对齐 5f285d04 原配方
+
+- 输入与范围：按用户指定提交 `5f285d04de871efae819dbe3cfb0bf2b3a698a21` 的 `examples/deepseek_v41_w4a8/{prefill,decode,env,router}.sh` 调整 EPD 示例；保留原目录不变。本次修改 EPD 角色脚本、公共 env/common、配置模板与使用指南，同步导航及安装 Skill，未修改 adapter 或模型运行时代码，未提交或推送。
+- 默认配方：P 恢复 TP8/CP8/EP8、interleave、cache layer split、bounded replay、MegaMoE/normal、显存 0.85、并发 32 与 32768 prefill budget；D 恢复 TP8/DP8/EP8、DeepEP/DeepGEMM low_latency、single batch overlap、显存 0.86、并发/Graph max batch 64。两端 DSPARK block size 5、LightOp/Engram/HIPC/BLAS/SHCA 环境开关保留原值，不再默认使用此前的 CP1/eager/无投机模板。
+- EPD 增量：新增 E=TP1/PP1 的显式 encoder-only 启动参数；P 添加 language-only、E URL/backend/bootstrap，D 保持原模型参数。复用原 `sglang serve` 与“端口 模型路径”位置参数、日志 tee；Router 恢复 API 30003、metrics 29003、timeout 120000、P/D HTTP 均 30000、KV bootstrap 8998。env 增加完整官方源码路径，公共配置保留 provider/Mooncake SDK/tuning/EPLB 输入，支持环境变量或 ignored .env、dry-run 和启动前预检。
+- 实际验证：参考提交全部 P/D 模型参数逐 token 保持原顺序；环境 export 逐项一致（P no_proxy 仅增加 E 地址）。6 份 Bash 语法、四角色 dry-run、位置参数/含空格路径/JSON 尾部透传、无 .env 的 export 配置、非法 encoder backend 拒绝共 13 项检查通过；12 个 shell shim 用例覆盖四角色预检成功/失败、服务退出码传播。shim 仅在 ignored 副本中移除 LD_PRELOAD，未运行宿主 Python 或真实服务。原 W4A8 四脚本与指定提交内容一致；来源/目标 SHA256 保存在本轮证据。
+- 文档与门禁：186 处相对链接/锚点、文档 fence、安装 Skill validator、导览 build/--check 与差异检查通过。全量 unittest 132 项，5 failures、7 errors、13 skipped，失败/错误测试名称与已保存基线运行一致；L0 检查 656 个 Python 文件与 8 个 Skill，仍仅报告历史原文中的两个失效链接。开发记录仅 EOF 追加，前文全部字节保留。
+- 未验证项：新增 EPD + CP8/MegaMoE/DSPARK/W4A8 组合、真实权重、HCU kernel/provider、完整 Hook 加载、E embedding、KV/hidden 传输、图像生成与精度性能均未实测；原普通 PD 历史结果不外推为本次 EPD 验收。浏览器访问主机不可用，导览截图、交互与窄屏验收受阻。证据为 ignored `artifacts/dsv41-epd-script-alignment-20261119/`，不改写旧日志。
+
+## 2026-11-19 EPD 直接 source 配置与路径查找
+
+- 范围：按用户要求修改 [env.sh](../examples/deepseek_v41_epd/env.sh)，可在项目根目录直接 source；common 先加载默认配置，E/P/D 启动时才应用各自运行环境。用户指定 E/Router、P、D 分别为 `10.6.14.7`、`10.6.14.6`、`10.6.14.4`，Router 默认绑定 E 地址；已有显式变量优先。保留此前全部记录，本条仅 EOF 追加；未修改 adapter、模型实现或原 W4A8 四脚本，未提交或推送。
+- 配置边界：source 不再要求预设 EPD_DRY_RUN/EPD_DEVICES，不修改当前 shell 选项、GPU 可见性、PYTHONPATH 或动态库变量；plugin 根据脚本定位，adapter 默认同级。模型、SDK、tuning、专家路径未知时不填写虚构位置，角色启动缺输入会明确报错；模型路径删除未经确认的默认值，可通过位置参数提供。已安装 provider 无需额外 PYTHONPATH，私有 provider site 仍需显式配置。旧 .env/EPD_CONFIG 的覆盖顺序在指南说明。
+- 新增 [find_paths.py](../examples/deepseek_v41_epd/find_paths.py) 与 epd_find_paths 函数：通过 `python -S` 只读安装 metadata、完整官方 checkout 和限定目录深度的候选文件，不执行 sitecustomize、.pth 或推理包导入；官方 editable direct_url 对应完整 checkout 时可自动定位，其余结果只打印候选，不自动选择权重、SDK、tuning 或专家配置。查找不是 SHA、ABI、权重或服务验收。
+- 本次实际验证：13 组离线检查通过，覆盖六份 Bash 语法、原脚本 source 失败反例、重复 source 和 shell/设备/库环境保持、显式覆盖、三节点四角色 dry-run、含空格路径、无额外 provider site、TP1/CP8/DP8/EP8 参数与 Router 地址、非法 backend/缺路径/缺模型阻断、限定扫描与不合规候选拒绝、editable metadata 定位、实际 `python -S` 子进程不执行 PYTHONPATH 上的 sitecustomize，以及原 W4A8 四脚本与指定提交一致。证据保存在 ignored `artifacts/dsv41-epd-source-env-20261119/`，不改写此前原始日志。
+- 仓库检查：unittest 132 项，5 failures、7 errors、13 skipped，失败/错误测试名与此前脚本对齐轮保存结果相同；L0 检查 657 个 Python 文件、8 个 Skill，仍只有历史原文两个缺失文件链接。23 处相对链接/锚点与文档 fence、安装 Skill validator、差异检查通过；开发记录原字节前缀核验通过。导览随本次文档重建并检查快照。
+- 未验证：当前为 Windows 离线环境，三台容器的路径查找、完整宿主/Hook 加载、provider ABI、真实模型/HCU、SHCA/RDMA 和 EPD 请求未执行。浏览器 inventory 再次返回 browser access host unavailable，实际导览截图、交互与窄屏验收受阻；不以解析检查替代设备或视觉验收。
+
+## 2026-11-19 EPD 补入用户提供的 tuning 与专家文件目录
+
+- 输入与范围：用户确认 tuning 目录与两份专家文件位于其工作目录，本次仅在 [env.sh](../examples/deepseek_v41_epd/env.sh) 补入 BLAS_TUNING_ROOT、PREFILL_EXPERT_LOCATION、DECODE_EXPERT_LOCATION 的默认值；专家文件名沿用来源脚本的 prefill_static_load.pt 与 decode_static_load.pt，既有显式变量仍优先。未改 adapter、模型实现或原 W4A8 配方，未提交或推送；开发记录仅在 EOF 追加并核验原字节前缀。
+- 实际验证：六份 Bash 语法、直接 source 默认值、显式路径覆盖、四角色 dry-run、P/D 四项 tuning 环境与专家 CLI 参数检查通过。L0 检查 657 个 Python 文件与 8 个 Skill，仍仅报告前文两个既有失效链接。本次仅修改配置默认值，未重复全量 unittest；此前执行结果见上一条，不能计作本次验证。导览随本条记录重建并核对快照，差异检查通过。
+- 未验证项：Windows 本机无法访问三台容器的实际文件，未核验 tuning 内部四项布局、专家文件名与内容、模型与 SDK 路径或 HCU/EPD 服务。实际导览截图、交互与窄屏未复验，上一轮浏览器访问主机不可用的限制仍保留。本轮证据位于 ignored artifacts/dsv41-epd-user-paths-20261119/，不改写既有日志。
+
+## 2026-11-19 EPD 配置用户选定的 W4A8 模型目录
+
+- 输入与范围：按用户提供的路径查找结果，在 [env.sh](../examples/deepseek_v41_epd/env.sh) 将 MODEL_PATH 默认值设为其选定的完整多模态 W4A8 模型目录；E/P/D 共用该默认值，既有显式环境变量和模型位置参数仍可覆盖。同步 两仓启动指南 的默认值说明，保留官方完整 checkout 与 Mooncake SDK 尚未定位的事实。未改 adapter、模型实现、其他配置默认值或原 W4A8 配方，未提交或推送。
+- 实际验证：六份 Bash 语法、source 默认模型与显式覆盖、四角色 dry-run、E/P/D 默认模型 CLI 参数及模型位置参数覆盖检查通过。L0 检查 657 个 Python 文件与 8 个 Skill，仍仅报告历史原文中的两个失效链接。本次仅修改模型目录配置及说明，未重复全量 unittest；文档链接/锚点与 fence、开发记录原字节前缀、导览 build/--check 和差异检查单独核验。
+- 未验证项：Windows 本机未访问服务器模型内容、补齐官方源码或 SDK 路径、启动 HCU 服务或执行图像请求。实际导览截图、交互与窄屏未复验，保留此前浏览器访问主机不可用的限制；不把 dry-run 或用户提供的候选目录记为设备验收。本轮证据位于 ignored artifacts/dsv41-epd-model-path-20261119/；本条仅 EOF 追加，不改写既有记录与日志。
+
+## 2026-11-19 EPD 支持系统安装的 Mooncake 与 RDMA 库
+
+- 输入与范围：用户提供 Mooncake engine.so 成功导入、ldd 无缺失、libibverbs 解析到系统库及真实 SHCA provider 位于系统目录的日志。此前路径查找只匹配私有 SDK 布局，不能据此判断系统未安装依赖。本轮按安装 Skill 修改 [env.sh](../examples/deepseek_v41_epd/env.sh)、[预检](../examples/deepseek_v41_epd/preflight.py)、路径查找提示和配置模板，同步指南、示例说明与 Skill；未改 adapter、模型实现、官方源码要求、原 W4A8 四脚本或 P/D 模型参数，未提交或推送。
+- 行为：MOONCAKE_ROOT 空值使用当前 Python 中的 Mooncake 和现有动态库环境；设置时保留原私有 SDK preload/library/include，并加入其 Python site，预检核对实际扩展归属。私有库的文件检查改为非空，拒绝此前离线 fixture 的零字节占位文件。预检导入 TransferEngine、记录扩展路径和 distribution 版本，不隐藏导入异常，也不声称完成 SHCA 设备初始化或 ABI 验证。
+- 本轮实际验证：七组离线检查通过，覆盖修复前空 root 失败反例、系统模式保留未设置/已有动态库环境、两模式四角色 dry-run、含空格私有路径与 Python site、私有零字节库拒绝及完整 fixture 布局、预检符号/归属/缺包异常边界、原 W4A8 四脚本与指定提交一致。fixture 与 fake 模块仅用于离线边界检查，不计作原生扩展或设备运行。
+- 仓库检查：全量 unittest 132 项，5 failures、7 errors、13 skipped，失败/错误测试名称与此前保存日志一致；L0 检查 657 个 Python 文件和 8 个 Skill，仍只有历史原文两个失效链接。安装 Skill 元信息校验通过；文档链接/锚点、fence、开发记录原字节前缀、导览 build/--check 与差异检查单独核验。证据保存在 ignored artifacts/dsv41-epd-system-mooncake-20261119/；本条仅 EOF 追加，不改写原记录与旧日志。
+- 未验证项：用户日志仅证明所示容器的扩展导入与文件解析，不证明 E/P/D 三端环境一致、系统 SHCA ABI 匹配或 RDMA/EPD 传输可用。Windows 本机无 HCU，未运行真实预检 main、官方/adapter/plugin 完整加载或模型服务；官方完整 checkout 路径仍未补齐。浏览器 inventory 本轮仍返回 browser access host unavailable，实际导览截图、交互与窄屏验收受阻；不以解析或 dry-run 代替。
+
+## 2026-11-19 EPD 复用当前环境安装的 SGLang
+
+- 输入与范围：用户要求去掉 EPD 的 OFFICIAL_ROOT，沿用提交 `5f285d04de871efae819dbe3cfb0bf2b3a698a21` 使用已安装 SGLang 的方式。核对原 W4A8 四脚本不含该变量；本轮修改 [env.sh](../examples/deepseek_v41_epd/env.sh)、[预检](../examples/deepseek_v41_epd/preflight.py)、[路径查找](../examples/deepseek_v41_epd/find_paths.py) 与配置模板，同步示例说明、部署指南和安装 Skill。未改 adapter、模型实现、E/P/D 模型参数或原 W4A8 四脚本，未提交或推送。
+- 行为：删除官方 checkout 变量、自动定位及 PYTHONPATH 注入，不再要求官方 Git SHA 或源码树状态；SGLang 由当前 Python 环境解析，预检记录 distribution 版本和实际模块路径，保留 adapter/plugin 来源、启动、模型、设备与 Mooncake 检查。路径查找保留已安装包 metadata 和其他依赖候选，不再扫描官方源码目录或生成其 export。
+- 本轮实际验证：九组离线检查通过，覆盖修改前缺变量失败反例、source 不调用 Python 且保留 shell/设备/库环境、未设置/空值/遗留变量三种状态下四角色 dry-run、系统与私有 Mooncake/provider 搜索路径、非 dry-run 路径检查无需官方源码、三个模型角色的离线预检版本/来源与两仓 Git 查询、metadata-only 路径查找、原 W4A8 四脚本与指定提交一致、当前 EPD 示例无该变量引用。fake 模块仅用于预检控制流，不计作真实依赖或设备验证。
+- 仓库检查：全量 unittest 132 项，5 failures、7 errors、13 skipped，失败/错误测试名称与上一轮日志一致；L0 检查 657 个 Python 文件和 8 个 Skill，仍仅报告历史原文中的两个失效链接。安装 Skill 元信息校验通过；文档链接/锚点、fence、开发记录原字节前缀、导览 build/--check 与差异检查单独核验。本轮证据保存在 ignored artifacts/dsv41-epd-installed-sglang-20261119/；本条仅 EOF 追加，保留原记录与旧日志。
+- 未验证项：Windows 本机无 HCU，实际容器中的 SGLang/adapter/plugin 完整加载、provider ABI、模型服务、SHCA/RDMA 与 EPD 请求未执行。当前已安装 SGLang 的真实版本与兼容性仍需在三端运行时核对。实际导览截图、交互与窄屏本轮未复验，保留上一轮 browser access host unavailable 的限制，不以解析检查代替视觉验收。
+
+## 2026-11-19 EPD P 允许显式选择 DeepGEMM runtime
+
+- 输入与范围：用户提供当前 Python 3.12 中 deepgemm 与 deepgemm.mega 的真实路径，并确认 pack_w4a8_moe_hipc_weight、get_symm_buffer_for_mega_moe、mega_moe_preprocess、fp8_mega_moe、tile256_gate_up 五个接口可调用；此前 standalone megamoe 缺包导致 P 在参数检查阶段退出。本轮仅调整 [EPD P 脚本](../examples/deepseek_v41_epd/prefill.sh) 保留调用方显式 runtime 选择，并打印实际值；同步配置模板、示例说明、部署指南 §3.2 和安装 Skill。默认仍为原提交的 megamoe，不自动选择其他 provider；未改 adapter、plugin 模型数学或原 W4A8 四脚本，未提交或推送。
+- 行为与启动：显式设置 SGLANG_HCU_MEGA_MOE_RUNTIME=deep_gemm 使用 plugin 已有的 DeepGEMM W4A8 路径，框架参数 --moe-a2a-backend megamoe 保持不变。P 原脚本已关闭 prefill Graph，文档命令再传 --cuda-graph-backend-decode disabled，满足当前 W4A8 loader 的两阶段 Graph 禁用条件；D 不受此命令影响。接口存在不证明 mode/quant_mode 的原生 ABI、模型布局或生成正确，DeepGEMM 路径的 H=5120、I=2304、本地专家不超过 64 和离线 EPLB 约束保留。
+- 本轮实际验证：六组脚本检查通过，覆盖六份 Bash 语法、两种显式 runtime 的保留/export、两阶段 P Graph 与原 TP8/CP8/EP8/DSPARK 参数、空值/未设置回到 megamoe、修改前脚本覆盖选择的反例、默认服务 argv 不变、E/D/Router dry-run、原 W4A8 四脚本与 5f285d04 逐字一致。已有 provider 准入回归本轮重跑通过；CPU Torch 配合显式原生/collective 替身的八项路由、空 rank、权重/scale 布局及非法形状检查通过，不计作真实 HCU 数值或 ABI 证据。
+- 仓库检查：全量 unittest 132 项，5 failures、7 errors、13 skipped，失败/错误名称与上一轮保存日志相同；L0 检查 657 个 Python 文件、8 个 Skill，仍仅历史记录中的两个失效链接。安装 Skill validator、24 处文档链接/锚点与 fence、开发记录原字节前缀、导览 build/--check 和差异检查单独核验。证据位于 ignored artifacts/dsv41-epd-deepgemm-runtime-20261119/；本条仅 EOF 追加，保留全部已有记录和原始日志。
+- 未验证项：Windows 本机无 HCU，未操作远端容器，未运行真实 DeepGEMM kernel/ABI、完整三仓加载、模型请求、CP8/DSPARK、SHCA/RDMA 或 EPD 传输；用户接口输出不作上述通过结论。实际导览截图、交互与窄屏本轮未复验，保留此前 browser access host unavailable 的限制；不以结构检查代替视觉验收。
+
+## 2026-11-22 EPD 迁移本地提交前核验
+
+- 提交范围：将当前 proj/deepseek4.1 分支自 5f285d04 起积累的 EPD 运行时、角色启动脚本、来源与 Hook 合同、CPU 回归和文档整理为一次本地提交。E 运行视觉塔，P/D 使用 language-only；包括完整图像 span、embedding pool lease、错误状态传播、CP/staging 索引边界及多模态 prefill Graph 准入。启动脚本复用已安装 SGLang，支持系统 Mooncake 与显式 DeepGEMM runtime，原 W4A8 四脚本保持不变。
+- 仓库边界：本次仅提交 sglang-plugin-das。adapter-das 的 FlashInfer top-p/top-k renorm 导出修复仍为另一仓的独立工作树改动，不包含在本提交中；用户日志显示 D 端仍加载 site-packages 中的旧 hcu_adapter，需同步并重新安装后重启验证。此结论不表示远端修复已经生效。
+- 本次实际验证：Windows/Python 3.12.10 下，用既有隔离 CPU 测试环境和固定官方文件快照执行 tests/runtime/dsv41_epd_cpu.py，19 项通过。系统 Python 执行全量 unittest，132 项中 5 failures、7 errors、13 skipped，失败/错误集合与此前保留的原 HEAD 对照一致。L0 检查 657 个 Python 文件、8 个 Skill，仅报告历史原文两处既有缺失文件链接，不改写历史记录来消除报告。日志为 ignored artifacts/local-commit-epd-cpu.log 和 artifacts/local-commit-unittest.log；这两类检查不能宣称全仓门禁通过。
+- 本次辅助检查：六份 EPD Bash 脚本语法通过，原 W4A8 四脚本与 HEAD 一致；两个修改的 Skill 使用系统 Python 的 quick_validate.py 校验通过。开发记录追加前的原字节前缀保持不变；导览已重建并通过快照检查。
+- 未验证与风险：真实 HCU 数值、Graph、完整两仓加载、SHCA/RDMA、EPD 原请求和性能未在本机执行；保留远端日志中独立的 P 端 hipBLASLt OOM 与 D 端 Missing 导出问题，不能记作 EPD 服务验收完成。本次浏览器 inventory 报 Computer Use native pipe is unavailable（os error 2），实际截图、交互与窄屏验收受阻。开发记录仅在 EOF 追加，已有记录保留；提交只落本地，不推送远程。
