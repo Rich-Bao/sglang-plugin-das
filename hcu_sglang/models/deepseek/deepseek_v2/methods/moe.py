@@ -679,8 +679,25 @@ def forward_deepep(
     )
 
     if hidden_states.shape[0] > 0:
-        # router_logits: (num_tokens, n_experts)
-        router_logits = self.gate(hidden_states, forward_batch=forward_batch)
+        use_vision_topk = self.gate.e_score_correction_bias_vl is not None
+        expert_location_dispatch_info = (
+            N0.ExpertLocationDispatchInfo.init_new(layer_id=self.layer_id)
+            if not self.is_nextn else None
+        )
+        fused_topk_output = (
+            self.topk.forward_hcu_mega_gate(
+                hidden_states, self.gate.weight,
+                getattr(forward_batch, "hcu_moe_valid_token_mask", None),
+                expert_location_dispatch_info=expert_location_dispatch_info,
+                num_token_non_padded=forward_batch.moe_num_token_non_padded(),
+            )
+            if C._is_hcu and not self.is_hash and not self.is_nextn and not use_vision_topk
+            else None
+        )
+        router_logits = (
+            fused_topk_output.router_logits if fused_topk_output is not None
+            else self.gate(hidden_states, forward_batch=forward_batch)
+        )
         if not sbo_enabled_flag and self.num_fused_shared_experts == 0:
             if self.alt_stream is not None:
                 self.alt_stream.wait_stream(N0.torch.cuda.current_stream())
@@ -702,7 +719,10 @@ def forward_deepep(
             if getattr(self, "is_hash", False)
             else {}
         )
-        if self.gate.e_score_correction_bias_vl is not None:
+        if fused_topk_output is not None:
+            topk_output = fused_topk_output
+            self.topk.record_mega_gate_output(topk_output)
+        elif use_vision_topk:
             topk_output = N0.vision_topk(
                 self,
                 router_logits,
@@ -714,13 +734,7 @@ def forward_deepep(
                 hidden_states,
                 router_logits,
                 num_token_non_padded=forward_batch.moe_num_token_non_padded(),
-                expert_location_dispatch_info=(
-                    N0.ExpertLocationDispatchInfo.init_new(
-                        layer_id=self.layer_id,
-                    )
-                    if not self.is_nextn
-                    else None
-                ),
+                expert_location_dispatch_info=expert_location_dispatch_info,
                 **topk_kwargs,
             )
     else:

@@ -249,7 +249,14 @@ class DSparkAttention(MqaAttentionBase):
         if o.shape[1] != self.n_local_heads:
             o = o[:, : self.n_local_heads, :]
 
-        if self._use_fast_kernel:
+        input_quant_args = None
+        if self.fuse_int8_small_ops and self._use_fast_kernel:
+            input_quant_args = channelwise_int8.rope_grouped_input(
+                o, self.freqs_cis, positions, self.n_local_groups, self.o_lora_rank, rd
+            )
+        if input_quant_args is not None:
+            pass
+        elif self._use_fast_kernel:
             fused_rope_inplace(
                 o[..., -rd:], None, self.freqs_cis, positions=positions, inverse=True
             )
@@ -282,7 +289,10 @@ class DSparkAttention(MqaAttentionBase):
         wo_a = self.wo_a.weight.view(self.n_local_groups, self.o_lora_rank, -1)
         if self.wo_a_int8:
             o = channelwise_int8.grouped(
-                o, self.wo_a, self.n_local_groups, self.o_lora_rank
+                o, self.wo_a, self.n_local_groups, self.o_lora_rank,
+                input_quant_args=input_quant_args,
+                quantize_output=(self.fuse_wo_b_int8 and o.dtype == torch.bfloat16
+                                 and not get_forward().sp_active),
             )
         elif self._use_fast_kernel:
             o = _apply_wo_a_bf16_matmul(
@@ -294,7 +304,7 @@ class DSparkAttention(MqaAttentionBase):
             )
         else:
             o = torch.einsum("bgd,grd->bgr", o.float(), wo_a.float()).to(q.dtype)
-        value = o.reshape(o.shape[0], o.shape[1] * o.shape[2])
+        value = o.flatten(1) if isinstance(o, torch.Tensor) else o
         out, _ = self.wo_b(value, skip_all_reduce=defer_all_reduce)
         return (
             mhc.AttnOutput(out)

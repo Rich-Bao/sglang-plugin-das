@@ -19,6 +19,8 @@ from hcu_sglang.models.deepseek.current_v4.replay_scope import bcg_tail_kv_store
 globals().update({name:value for name,value in vars(upstream).items()
                   if not name.startswith('__')})
 _is_hcu = is_hcu()
+if _is_hcu:
+    from hcu_sglang.models.deepseek.current_v4.execution import hip as _hip
 _use_aiter = _use_aiter and not _is_hcu
 if _is_hcu:
     _is_cuda = False
@@ -313,6 +315,10 @@ class MqaAttentionBase(nn.Module):
             prefix=add_prefix("wo_b", prefix),
             parallel_group="attn_tp",
         )
+        self.fuse_int8_small_ops = False
+        self.fuse_wo_b_int8 = False
+        if _is_hcu:
+            _hip.init_wo_small_op_fusion(self)
 
         from sglang.kernels.ops.attention.deepseek_v4_rope import precompute_freqs_cis
 
@@ -647,7 +653,7 @@ class MQALayer(MqaAttentionBase):
             and self.wo_a.weight.shape == (self.n_local_groups * self.o_lora_rank, 4096)
             and (self.n_local_groups, self.o_lora_rank) == (2, 1024)
         )
-        if _is_hip:
+        if _is_hip or _is_hcu:
             _hip.init_mqa_layer(self, quant_config)
 
         # KV cache write is always fused into the K kernel
@@ -810,7 +816,7 @@ class MQALayer(MqaAttentionBase):
         self, q: torch.Tensor
     ) -> Tuple[torch.Tensor, torch.Tensor | Mxfp8SwizzledInput]:
         # The indexer needs the BF16 normalized row; wq_b needs the quantized one.
-        if _is_hip:
+        if _is_hip or _is_hcu:
             return _hip.q_norm_for_wq_b(self, q)
         method = self.wq_b.quant_method
         if (
@@ -2078,6 +2084,12 @@ class MQALayer(MqaAttentionBase):
                 and 0 < o.shape[0] <= _FUSED_WO_A_MAX_TOKENS
             )
 
+            input_quant_args = None
+            if self.fuse_int8_small_ops and inv_rope is None and not fuse_rope_wo_a:
+                input_quant_args = channelwise_int8.rope_grouped_input(
+                    o, self.freqs_cis, positions, self.n_local_groups,
+                    self.o_lora_rank, self.qk_rope_head_dim,
+                )
             if _is_npu:
                 cos4, sin4 = self._get_npu_rope_position_cache(
                     forward_batch, positions, o.dtype, inverse=True
@@ -2089,7 +2101,7 @@ class MQALayer(MqaAttentionBase):
                     sin4,
                     qk_nope_dim=self.qk_nope_head_dim,
                 )
-            elif inv_rope is None and not fuse_rope_wo_a:
+            elif inv_rope is None and not fuse_rope_wo_a and input_quant_args is None:
                 # The fused path folds this in; it must not run twice.
                 fused_rope_inplace(
                     o[..., -self.qk_rope_head_dim :],
@@ -2103,7 +2115,10 @@ class MQALayer(MqaAttentionBase):
 
             if self.wo_a_int8:
                 o = channelwise_int8.grouped(
-                    o, self.wo_a, self.n_local_groups, self.o_lora_rank
+                    o, self.wo_a, self.n_local_groups, self.o_lora_rank,
+                    input_quant_args=input_quant_args,
+                    quantize_output=(self.fuse_wo_b_int8 and o.dtype == torch.bfloat16
+                                     and not get_forward().sp_active),
                 )
             elif fuse_rope_wo_a:
                 wo_a = self.wo_a.weight.view(self.n_local_groups, self.o_lora_rank, -1)

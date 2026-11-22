@@ -15,6 +15,7 @@ from hcu_sglang.utils.detection import is_hcu
 from hcu_sglang.layers.quantization import quant_ops as ops
 from hcu_sglang.layers.quantization.cache_config import W8a8GetCacheJSON
 from lightop.quant import per_token_quant_int8
+from hcu_sglang.layers.fused_rms_quant import Int8QuantizedInput
 
 _use_fused_rms_quant = get_bool_env_var("SGLANG_USE_LEGACY_FUSED_RMS_QUANT")
 _use_fused_silu_mul_quant = get_bool_env_var("SGLANG_USE_FUSED_SILU_MUL_QUANT")
@@ -221,15 +222,24 @@ def apply_weights(
     silu_quant_args: Optional[list[torch.Tensor]] = None,
 ) -> torch.Tensor:
     # TODO: add cutlass_scaled_mm_azp support
-    if _use_fused_rms_quant and input_quant_args is not None:
+    if isinstance(x, Int8QuantizedInput):
+        if not getattr(self, "supports_int8_quantized_input", False):
+            raise TypeError("INT8 operand requires an opted-in channelwise scheme")
+        x_q, x_scale, output_dtype = x.unpack()
+    elif input_quant_args is not None and (
+        _use_fused_rms_quant or getattr(self, "supports_prequantized_input", False)
+    ):
+        output_dtype = x.dtype
         assert len(input_quant_args) == 2
         x_q, x_scale = input_quant_args
     elif _use_fused_silu_mul_quant and silu_quant_args is not None:
+        output_dtype = x.dtype
         x_q, x_scale = silu_quant_args
     else:
+        output_dtype = x.dtype
         x_q, x_scale = per_token_quant_int8(x)
 
-    # return quant_ops.custom_scaled_mm(x_q, layer.weight, x_scale, layer.weight_scale, out_dtype=x.dtype, bias=bias)
+    # return quant_ops.custom_scaled_mm(x_q, layer.weight, x_scale, layer.weight_scale, out_dtype=output_dtype, bias=bias)
 
     if self.w8a8_strategy == 1:
         m = x_q.shape[0]
@@ -272,7 +282,7 @@ def apply_weights(
             layer.weight,
             x_scale,
             layer.weight_scale,
-            out_dtype=x.dtype,
+            out_dtype=output_dtype,
             bias=bias,
             best_config=best_config,
         )
@@ -282,7 +292,7 @@ def apply_weights(
             layer.weight,
             scale_a=x_scale,
             scale_b=layer.weight_scale,
-            out_dtype=x.dtype,
+            out_dtype=output_dtype,
             bias=bias,
         )
     elif self.w8a8_strategy == 3:
@@ -291,7 +301,7 @@ def apply_weights(
             layer.weight,
             scale_a=x_scale,
             scale_b=layer.weight_scale,
-            out_dtype=x.dtype,
+            out_dtype=output_dtype,
             bias=bias,
         )
     else:
@@ -300,7 +310,7 @@ def apply_weights(
             layer.weight,
             scale_a=x_scale,
             scale_b=layer.weight_scale,
-            out_dtype=x.dtype,
+            out_dtype=output_dtype,
             bias=bias,
         )
 
@@ -325,6 +335,25 @@ def around_apply(original, self, layer, x, bias, input_quant_args=None, silu_qua
     return apply_weights(self, layer, x, bias, input_quant_args, silu_quant_args)
 
 
+def around_linear_apply(original, self, layer, x, bias=None, input_quant_args=None, silu_quant_args=None):
+    if not is_hcu() or (input_quant_args is None and silu_quant_args is None):
+        return original(self, layer, x, bias)
+    scheme = layer.scheme
+    if scheme is None:
+        raise ValueError("A scheme must be defined for each layer")
+    supported = getattr(scheme, "_apply_weights_supported_kwargs", None)
+    if supported is None:
+        supported = frozenset(inspect.signature(scheme.apply_weights).parameters)
+        scheme._apply_weights_supported_kwargs = supported
+    kwargs = {"layer": layer, "x": x, "bias": bias}
+    for name, value in (("input_quant_args", input_quant_args), ("silu_quant_args", silu_quant_args)):
+        if value is not None:
+            if name not in supported:
+                raise TypeError(f"{type(scheme).__name__} does not support {name}")
+            kwargs[name] = value
+    return scheme.apply_weights(**kwargs)
+
+
 def register_hooks():
     from sglang.srt.plugins.hook_registry import HookRegistry, HookType
     if not is_hcu():
@@ -335,6 +364,10 @@ def register_hooks():
         raise RuntimeError("Native INT8 scale normalization already exists; re-review source contract")
     cls._normalize_weight_scale = staticmethod(_normalize_weight_scale)
     cls._apply_weights_supported_kwargs = _SUPPORTED_ARGS
+    HookRegistry.register(
+        "sglang.srt.layers.quantization.compressed_tensors.compressed_tensors.CompressedTensorsLinearMethod.apply",
+        around_linear_apply, HookType.AROUND,
+    )
     for name, callback in (("__init__", around_init), ("process_weights_after_loading", around_process), ("apply_weights", around_apply)):
         HookRegistry.register(
             "sglang.srt.layers.quantization.compressed_tensors.schemes.compressed_tensors_w8a8_int8.CompressedTensorsW8A8Int8." + name,

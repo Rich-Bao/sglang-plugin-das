@@ -364,6 +364,7 @@
     "sglang.srt.layers.cp.utils.is_glm_dsa_cache_layer_split_enabled",
     "sglang.srt.layers.cp.utils.prepare_cp_forward",
     "sglang.srt.layers.engram._registered_device_ptr",
+    "sglang.srt.layers.engram.engram_gate",
     "sglang.srt.layers.hyperconnection.fused_hc_mix",
     "sglang.srt.layers.layer_boundary.ops.dp_gather",
     "sglang.srt.layers.layer_boundary.stage.StageBoundary.prepare",
@@ -700,5 +701,11 @@
     "DeepseekV41ImageProcessor._expand_image_spans",
     "DeepseekV4ForCausalLM instance.prepare_cp_inputs",
     "FastAPI route.endpoint and route.dependant.call before launch_server"
+  ],
+  "w4a8_decode_source_sha": "ee0cfdbdd553f036c89a3492deddb831493e002e",
+  "w4a8_decode_helper_surfaces": [
+    "TopK.forward_hcu_mega_gate",
+    "TopK._hcu_mega_gate_routing_supported",
+    "TopK.record_mega_gate_output"
   ]
 }

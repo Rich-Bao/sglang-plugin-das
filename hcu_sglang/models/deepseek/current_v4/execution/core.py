@@ -393,7 +393,7 @@ class DeepseekV4DecoderLayerBase(nn.Module):
         self.hc_pre_from_prev_sublayer = config.hc_pre_from_prev_sublayer
         if self.hc_pre_from_prev_sublayer:
             self.use_fused_mhc_post_pre = False
-        if _is_hip:
+        if _is_hip or _is_hcu:
             _hip.init_decoder_layer(self, quant_config)
         self.hc_cfg = mhc.HcConfig(
             mult=hc_mult,
@@ -544,7 +544,7 @@ class DeepseekV4DecoderLayerBase(nn.Module):
         """input_layernorm(hidden_states) as (the bf16 norm attention reads, the pre-quantized
         operand of its dense projections or None); coefficients is a ROCm boundary's pending
         reduce + sinkhorn."""
-        if _is_hip:
+        if _is_hip or _is_hcu:
             return _hip.input_norm(
                 self,
                 hidden_states,
@@ -1258,7 +1258,8 @@ class DeepseekV4Model(NativeDeepseekV4Model):
                         input_ids_global=input_ids_global,
                     )
                 else:
-                    if _is_hip and self.layers[i].hc_boundary_fused:
+                    if ((_is_hip or _is_hcu) and self.layers[i].hc_boundary_fused
+                            and _hip.fused_boundary_allowed(forward_batch, tail)):
                         state = forward_layer_fused_boundary(
                             self,
                             i,
@@ -1577,6 +1578,17 @@ class DeepseekV4Model(NativeDeepseekV4Model):
                 positions = cp_split_and_rebuild_position(forward_batch, positions)
                 input_ids = cp_round_robin_input_ids(input_ids)
             input_ids_global = input_ids
+
+        forward_batch.hcu_moe_valid_token_mask = None
+        if _is_hcu and envs.SGLANG_HCU_ENABLE_DSV41_BF16_MEGA_GATE.get() and (
+            forward_batch.forward_mode.is_decode() or forward_batch.forward_mode.is_target_verify()
+        ):
+            count = forward_batch.moe_num_token_non_padded()
+            rows = hidden_states.shape[0]
+            forward_batch.hcu_moe_valid_token_mask = (
+                torch.arange(rows, device=hidden_states.device) < count
+                if count is not None else torch.ones(rows, device=hidden_states.device, dtype=torch.bool)
+            )
 
         # Reset Compressor's per-step freqs_cis cache from any previous step.
         for _attr in ("freqs_cis_c4", "freqs_cis_c128"):

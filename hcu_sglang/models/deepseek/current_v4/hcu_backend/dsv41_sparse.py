@@ -5,6 +5,7 @@ share that storage.
 """
 from __future__ import annotations
 import logging
+from functools import lru_cache
 from typing import Optional, Tuple
 import torch
 from torch import nn
@@ -19,6 +20,21 @@ from sglang.srt.utils import add_prefix, is_gfx95_supported
 from hcu_sglang.utils.detection import is_hcu as is_hcu
 _is_hcu = is_hcu()
 
+
+@lru_cache(maxsize=1)
+def _load_indexer_prep_op():
+    try:
+        from lightop.attention import dsv41_indexer_rope_fake_quant
+    except (ImportError, OSError):
+        return None
+    return dsv41_indexer_rope_fake_quant
+
+
+def _indexer_prep_op():
+    if torch.cuda.is_current_stream_capturing() and not _load_indexer_prep_op.cache_info().currsize:
+        return None
+    return _load_indexer_prep_op()
+
 def _fused_dsv41_kernels(x: torch.Tensor) -> bool:
     return x.is_cuda and (torch.version.cuda is not None or is_gfx95_supported())
 
@@ -28,6 +44,15 @@ def _rope_fq4(x, freqs, rope_dim, *, compressed_kv=False, positions=None):
     if not _is_hcu and _fused_dsv41_kernels(x) and (x.dtype == torch.bfloat16):
         from sglang.kernels.ops.attention.dsv4.fp4_rope_fake_quant import rope_tail_fake_quant_fp4
         return rope_tail_fake_quant_fp4(x, freqs, rope_dim, compressed_kv=compressed_kv, positions=positions)
+    from sglang.srt.environ import envs
+
+    if (_is_hcu and envs.SGLANG_HCU_OPT_INDEXER_PREP.get() and not compressed_kv
+            and positions is not None and x.is_cuda and x.dtype == torch.bfloat16
+            and x.ndim == 3 and x.shape[-1] == 128 and rope_dim == 64
+            and x.is_contiguous()):
+        op = _indexer_prep_op()
+        if op is not None:
+            return op(x, freqs, positions)
     if positions is not None:
         freqs = freqs[positions]
     if _is_hcu and x.is_cuda and (x.dtype == torch.bfloat16):

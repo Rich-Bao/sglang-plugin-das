@@ -4,6 +4,7 @@
 from __future__ import annotations
 import sglang.srt.layers.linear as N
 from hcu_sglang.utils.detection import is_hcu
+from hcu_sglang.layers.fused_rms_quant import Int8QuantizedInput
 
 _use_fused_silu_mul_quant = N.get_bool_env_var("SGLANG_USE_FUSED_SILU_MUL_QUANT")
 _use_fused_silu_mul_fp8_quant = N.envs.SGLANG_USE_FUSED_SILU_MUL_FP8_QUANT.get() or _use_fused_silu_mul_quant
@@ -77,6 +78,13 @@ def forward(
     output_tensor=None,
     input_quant_args=None,
 ):
+    quantized_only = isinstance(input_, Int8QuantizedInput)
+    if quantized_only:
+        if not self.input_is_parallel or N.get_forward().sp_active:
+            raise ValueError("INT8 operand requires a local row input without SP")
+        if input_quant_args is not None or output_tensor is not None:
+            raise ValueError("Conflicting INT8 row operands")
+        input_quant_args = (input_.q, input_.scale)
     tp_rank, tp_size = N.get_group_rank_size(self.tp_group)
     if self.input_is_parallel:
         input_parallel = input_
@@ -246,6 +254,7 @@ def forward(
     return output, output_bias
 def around_row_forward(original, layer, *args, **kwargs):
     extended = any(name in kwargs for name in ("use_fused_silu_mul_quant", "use_fused_silu_mul_fp8_quant", "input_quant_args", "swiglu_limit"))
+    extended = extended or isinstance(args[0] if args else kwargs.get("input_"), Int8QuantizedInput)
     source_positional = len(args) > 4 or (len(args) == 4 and isinstance(args[3], (bool, type(None))))
     if is_hcu() and (extended or source_positional):
         return forward(layer, *args, **kwargs)
