@@ -56,7 +56,143 @@ def modules(**items):
 F = selected("hcu_sglang/layers/fused_rms_quant.py", ["Int8PerTokenInput", "Int8QuantizedInput"])
 
 
+def flashmla_module(fnuz=False):
+    fp8 = ModuleType("sglang.kernels.ops.quantization.fp8_kernel")
+    fp8.is_fp8_fnuz = lambda: fnuz
+    path = ROOT / "hcu_sglang/layers/attention/debug_flash_mla_adapter.py"
+    spec = importlib.util.spec_from_file_location("flashmla_decode_under_test", path)
+    module = importlib.util.module_from_spec(spec)
+    with modules(**{fp8.__name__: fp8}):
+        spec.loader.exec_module(module)
+    return module
+
+
+def flashmla_reference(q, caches, sink=None, value_dim=512):
+    if q.ndim == 3:
+        q = q.unsqueeze(1)
+    keys, masks = [], []
+    for cache, indices, lengths in caches:
+        indices = indices.reshape(*q.shape[:2], -1).long()
+        keys.append(cache.reshape(-1, 512)[indices.clamp_min(0)].double())
+        masks.append((indices >= 0) & (
+            torch.arange(indices.shape[-1]) < lengths.reshape(*q.shape[:2], 1)
+        ))
+    keys = torch.cat(keys, dim=-2)
+    valid = torch.cat(masks, dim=-1)
+    keys = keys.masked_fill(~valid.unsqueeze(-1), 0)
+    scores = torch.matmul(q.double(), keys.transpose(-1, -2)) / math.sqrt(512)
+    scores = scores.masked_fill(~valid.unsqueeze(-2), -torch.inf)
+    if sink is not None:
+        scores = torch.cat((scores, sink.double().reshape(1, 1, -1, 1).expand(*scores.shape[:-1], 1)), dim=-1)
+    probs = scores.softmax(-1)[..., :keys.shape[-2]]
+    probs = probs.masked_fill(~valid.unsqueeze(-2), 0)
+    return torch.matmul(probs, keys[..., :value_dim]).to(q.dtype)
+
+
+def flashmla_pack(module, values):
+    pages, width = values.shape[:2]
+    values = values.reshape(pages, width, 512)
+    nope = values[..., :448].to(module._FP8_DTYPE)
+    rope = values[..., 448:].bfloat16()
+    scale = torch.full((pages, width, 8), 127, dtype=torch.uint8)
+    data = torch.cat((nope.view(torch.uint8), rope.view(torch.uint8)), dim=-1)
+    packed = torch.cat((data.reshape(pages, -1), scale.reshape(pages, -1)), dim=-1)
+    decoded = torch.cat((nope.bfloat16(), rope), dim=-1)
+    return packed.reshape(pages, width, 1, 584), decoded
+
+
 class DecodeContracts(unittest.TestCase):
+    def test_flashmla_bf16_gather_to_real_torch_consumer(self):
+        module = flashmla_module()
+        selection = S(SGLANG_HACK_FLASHMLA_BACKEND=S(get=lambda: "torch"))
+        cls = methods("hcu_sglang/models/deepseek/current_v4/hcu_backend/backend.py", "DeepseekV4AttnBackend",
+                      ["_forward_flash_mla_decode", "_build_flash_mla_input_dict", "_call_flash_mla_with_kvcache"],
+                      _get_logical_forward_mode=lambda b: b, _is_hcu=True, envs=selection,
+                      flash_mla_with_kvcache_entrypoint=lambda **kwargs: module.around_flash_mla_with_kvcache_entrypoint(
+                          Mock(side_effect=AssertionError("original must not run on HCU")), **kwargs))
+        obj = cls()
+        obj.head_dim_v = 512
+        obj.softmax_scale = 512 ** -.5
+        obj._dsv4_bf16_flashmla_decode = True
+        obj._use_dsv4_bf16_gather_dedup = Mock(return_value=False)
+        obj._try_prepare_dsv4_w4a8_bf16_inputs = Mock(return_value=None)
+        generator = torch.Generator().manual_seed(64)
+        gathered = (torch.randn(96, 128, 1, 512, generator=generator) * .125).bfloat16()
+        gathered[0, 0] = torch.nan
+        indices = torch.tensor([[[-1, 129, 1]], [[257, 0, 0]]], dtype=torch.int32)
+        lengths = torch.tensor([3, 1], dtype=torch.int32)
+        obj._prepare_dsv4_bf16_flashmla_inputs = Mock(return_value=(gathered, indices, lengths, None, None, None))
+        q = (torch.randn(2, 4, 512, generator=generator) * .125).bfloat16()
+        sink = torch.randn(4, generator=generator)
+        detection = ModuleType("hcu_sglang.utils.detection")
+        detection.is_hcu = lambda: True
+        environ = ModuleType("sglang.srt.environ")
+        environ.envs = selection
+        for name in ("decode", "target_verify", "draft_extend_v2"):
+            with self.subTest(mode=name), modules(**{detection.__name__: detection, environ.__name__: environ}):
+                mode = S(**{f"is_{kind}": lambda kind=kind: kind == name for kind in ("decode", "target_verify", "draft_extend_v2")})
+                actual = obj._forward_flash_mla_decode(q=q, swa_k_cache=torch.zeros(1, 256, 584, dtype=torch.uint8),
+                    swa_page_indices=indices[:, 0], swa_topk_lengths=lengths, flashmla_metadata=None,
+                    attn_sink=sink, extra_k_cache=None, extra_indices=None, extra_topk_lengths=None,
+                    compress_ratio=0, layer_id=0, forward_batch=mode)
+                expected = flashmla_reference(q, [(gathered, indices, lengths)], sink).squeeze(1)
+                torch.testing.assert_close(actual, expected, rtol=.008, atol=.001)
+                self.assertTrue(torch.isfinite(actual).all())
+
+    def test_flashmla_bf16_packed_and_mixed_caches(self):
+        generator = torch.Generator().manual_seed(155)
+        values = (torch.randn(2, 4, 512, generator=generator) * .25).bfloat16()
+        q = (torch.randn(2, 2, 3, 512, generator=generator) * .25).bfloat16()
+        ids = torch.tensor([[[1, -1, 5], [7, 1, 0]], [[2, 5, 0], [1, 2, 0]]], dtype=torch.int32)
+        lengths = torch.tensor([[3, 2], [0, 1]], dtype=torch.int32)
+        extra_ids = torch.tensor([[[2, 7], [3, -1]], [[1, 5], [6, 2]]], dtype=torch.int32)
+        extra_lengths = torch.tensor([[1, 2], [0, 2]], dtype=torch.int32)
+        for fnuz in (False, True):
+            module = flashmla_module(fnuz)
+            packed, decoded = flashmla_pack(module, values)
+            decoded[0, 0] = torch.nan
+            packed_bytes = packed.reshape(2, -1)
+            packed_bytes[0, :576] = 255
+            for main_packed, extra_packed in ((False, False), (True, True), (False, True), (True, False)):
+                for sink in (None, torch.tensor([-.2, .1, 1.])):
+                    for value_dim in (448, 512):
+                        with self.subTest(fnuz=fnuz, main=main_packed, extra=extra_packed, sink=sink is not None, value_dim=value_dim):
+                            main = packed if main_packed else decoded
+                            extra = packed if extra_packed else decoded.unsqueeze(2)
+                            actual, aux = module.flash_mla_with_kvcache_entrypoint(backend="torch", q=q, k_cache=main,
+                                indices=ids, topk_length=lengths, extra_k_cache=extra,
+                                extra_indices_in_kvcache=extra_ids, extra_topk_length=extra_lengths,
+                                attn_sink=sink, head_dim_v=value_dim, softmax_scale=512 ** -.5)
+                            expected = flashmla_reference(q, [(decoded, ids, lengths), (decoded, extra_ids, extra_lengths)], sink, value_dim)
+                            torch.testing.assert_close(actual, expected, rtol=.008, atol=.001)
+                            self.assertIsNone(aux)
+
+    def test_flashmla_bf16_multiple_tiles_masked_and_live_nan(self):
+        module = flashmla_module()
+        values = torch.full((2, 64, 1, 512), .25, dtype=torch.bfloat16)
+        values[0, 0] = torch.nan
+        q = torch.full((1, 4, 512), .125, dtype=torch.bfloat16)
+        ids = torch.full((1, 130), -1, dtype=torch.int32)
+        ids[0, 65] = 65
+        lengths = torch.tensor([66], dtype=torch.int32)
+        for sink in (None, torch.zeros(4)):
+            actual = module.flash_mla_with_kvcache_entrypoint(backend="torch", q=q, k_cache=values,
+                indices=ids, topk_length=lengths, attn_sink=sink, head_dim_v=512, softmax_scale=512 ** -.5)[0]
+            expected = flashmla_reference(q, [(values, ids, lengths)], sink)
+            torch.testing.assert_close(actual, expected, rtol=.008, atol=.001)
+        ids.fill_(0)
+        actual = module.flash_mla_with_kvcache_entrypoint(backend="torch", q=q, k_cache=values,
+            indices=ids, topk_length=torch.ones_like(lengths), head_dim_v=512, softmax_scale=512 ** -.5)[0]
+        self.assertTrue(torch.isnan(actual).all())
+
+    def test_flashmla_rejects_invalid_bf16_layout(self):
+        module = flashmla_module()
+        for shape in ((2, 4, 511), (2, 4, 2, 512), (8, 512)):
+            with self.subTest(shape=shape), self.assertRaisesRegex(ValueError, "BF16.*KV"):
+                module.flash_mla_with_kvcache_entrypoint(backend="torch", q=torch.zeros(1, 2, 512, dtype=torch.bfloat16),
+                    k_cache=torch.zeros(shape, dtype=torch.bfloat16), indices=torch.ones(1, 2, dtype=torch.int32),
+                    topk_length=torch.ones(1, dtype=torch.int32), head_dim_v=512, softmax_scale=512 ** -.5)
+
     def test_masked_moe_uses_ll_weights_and_pads_second_operand(self):
         combine = namedtuple("Combine", "hidden_states topk_ids topk_weights")
         n = selected("hcu_sglang/layers/moe/deepep_w4a8.py", ["run_masked_moe_core", "_pad_intermediate"], DeepEPLLCombineInput=combine)

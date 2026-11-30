@@ -2198,7 +2198,8 @@ class MQALayer(MqaAttentionBase):
                         wo_a = wo_a_weight.view(
                             self.n_local_groups, self.o_lora_rank, -1
                         )
-                        o = _apply_wo_a_bf16_matmul(
+                        from .execution.wo_a import apply_wo_a_bf16_matmul
+                        o = apply_wo_a_bf16_matmul(
                             o,
                             wo_a,
                             is_decode=forward_batch.forward_mode.is_decode(),

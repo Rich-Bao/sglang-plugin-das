@@ -990,7 +990,9 @@ class HCUW4A8Int8DeepEPMoEMethod(FusedMoEMethodBase):
         self.use_mega_moe = use_mega_moe
 
     @staticmethod
-    def _load_compressed_weight(loader, param, loaded_weight, *args, **kwargs):
+    def _load_compressed_weight(loader, param, loaded_weight, *args, layer=None, **kwargs):
+        if layer is not None and getattr(layer, "_skip_expert_location", False):
+            loader = layer._weight_loader_physical
         return loader(param, loaded_weight.t().contiguous(), *args, **kwargs)
 
     def create_weights(
@@ -1006,7 +1008,7 @@ class HCUW4A8Int8DeepEPMoEMethod(FusedMoEMethodBase):
         # No actorder indices or zero points are needed for this qualified path.
         extra_weight_attrs.update(is_transposed=True, quant_method="channel")
         extra_weight_attrs["weight_loader"] = functools.partial(
-            self._load_compressed_weight, extra_weight_attrs["weight_loader"]
+            self._load_compressed_weight, extra_weight_attrs["weight_loader"], layer=layer
         )
         shapes = {
             "w13_weight_packed": (

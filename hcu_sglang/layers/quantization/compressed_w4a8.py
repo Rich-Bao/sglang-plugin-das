@@ -77,6 +77,16 @@ def around_get_quant_method(original, config, layer, prefix):
     if not isinstance(layer, FusedMoE):
         return original(config, layer, prefix)
     a2a = get_moe_a2a_backend()
+    if a2a.is_none() and get_moe_runner_backend().is_triton():
+        resolved_scheme = _projection_scheme(config, layer, prefix)
+        if _is_channel_w4a8(resolved_scheme):
+            from hcu_sglang.layers.quantization.compressed_w4a8_tp import HCUCompressedTensorsW4A8Int8DynamicMoE
+            from sglang.srt.layers.quantization.compressed_tensors.compressed_tensors import CompressedTensorsFusedMoEMethod
+            layer.scheme = HCUCompressedTensorsW4A8Int8DynamicMoE(
+                config, resolved_scheme["weights"],
+            )
+            return CompressedTensorsFusedMoEMethod(config)
+        return original(config, layer, prefix)
     if not (a2a.is_megamoe() or (a2a.is_deepep() and get_moe_runner_backend().is_deep_gemm())):
         return original(config, layer, prefix)
     if not _is_channel_w4a8(_projection_scheme(config, layer, prefix)):
@@ -86,9 +96,24 @@ def around_get_quant_method(original, config, layer, prefix):
     return HCUW4A8Int8DeepEPMoEMethod(config, use_mega_moe=a2a.is_megamoe())
 
 
+def around_invoke_fused_moe(original, *args, **kwargs):
+    if is_hcu():
+        import inspect
+        values = inspect.signature(original).bind(*args, **kwargs).arguments
+        if values.get("use_int4_w4a16", False) and values.get("per_channel_quant", False):
+            from hcu_sglang.layers.moe.ct_w4a8_triton import run_w4a8
+            return run_w4a8(original, *args, **kwargs)
+    return original(*args, **kwargs)
+
+
 def register_hooks():
     from sglang.srt.plugins.hook_registry import HookRegistry, HookType
 
     owner = "sglang.srt.layers.quantization.compressed_tensors.compressed_tensors.CompressedTensorsConfig"
     HookRegistry.register(owner + ".__init__", around_init, HookType.AROUND)
     HookRegistry.register(owner + ".get_quant_method", around_get_quant_method, HookType.AROUND)
+
+    HookRegistry.register(
+        "sglang.kernels.ops.moe.fused_moe_triton_kernels.invoke_fused_moe_kernel",
+        around_invoke_fused_moe, HookType.AROUND,
+    )

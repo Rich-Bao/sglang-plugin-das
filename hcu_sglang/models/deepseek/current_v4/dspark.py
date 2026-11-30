@@ -4,6 +4,7 @@ from __future__ import annotations
 from hcu_sglang.layers.quantization import channelwise_int8
 import sglang.srt.models.deepseek_v4_dspark as upstream
 globals().update({name:value for name,value in vars(upstream).items() if not name.startswith('__')})
+from sglang.srt.runtime_context import get_forward
 from .attention import MqaAttentionBase, _is_cuda
 from hcu_sglang.mem_cache.hcu_v4_pool import DeepSeekV4TokenToKVPool
 
@@ -295,7 +296,8 @@ class DSparkAttention(MqaAttentionBase):
                                  and not get_forward().sp_active),
             )
         elif self._use_fast_kernel:
-            o = _apply_wo_a_bf16_matmul(
+            from .execution.wo_a import apply_wo_a_bf16_matmul
+            o = apply_wo_a_bf16_matmul(
                 o,
                 wo_a,
                 is_decode=forward_batch.forward_mode.is_decode(),

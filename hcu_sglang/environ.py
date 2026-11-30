@@ -9,6 +9,10 @@ from hcu_sglang.utils.detection import is_hcu
 
 
 _ENV_SPECS: dict[str, tuple[type, Any]] = {
+    "SGLANG_HCU_MEGA_MHC_OPT": (EnvBool, False),
+    "SGLANG_HCU_ROCBLAS_NN": (EnvBool, True),
+    "SGLANG_HCU_OPT_WO_A_TOKEN_MAJOR": (EnvBool, True),
+    "SGLANG_HCU_OPT_ENGRAM_HASH_IDS": (EnvBool, True),
     "SGLANG_HCU_FUSED_MHC_BOUNDARY": (EnvBool, False),
     "SGLANG_HCU_OPT_INDEXER_PREP": (EnvBool, True),
     "SGLANG_HCU_FUSE_INDEX_Q_ROPE_PACK": (EnvBool, False),
@@ -20,6 +24,10 @@ _ENV_SPECS: dict[str, tuple[type, Any]] = {
     "SGLANG_HCU_ENABLE_DSV41_BF16_MEGA_GATE": (EnvBool, False),
     "SGLANG_HCU_OPT_ENGRAM_GATE": (EnvBool, True),
     "SGLANG_DSV4_HC_BF16X3_MIN_ROWS": (EnvInt, 128),
+    "SGLANG_HCU_DSV41_BF16_MAIN_PROJ_PREPACK": (EnvBool, False),
+    "SGLANG_DSV4_CP_OUTPUT_INPLACE": (EnvBool, True),
+    "SGLANG_DSV4_CP_OUTPUT_INPLACE_MAX_CYCLE": (EnvInt, 128),
+    "SGLANG_OPT_DSV41_CP_LOCAL_COMPRESSOR_PROJECTION": (EnvBool, False),
 
     "SGLANG_MOE_C_NATIVE_SORT": (EnvBool, False),
     "SGLANG_QWEN4_COMPACT_PREFILL": (EnvBool, False),

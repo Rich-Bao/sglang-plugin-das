@@ -653,10 +653,9 @@ def _run_mega_routed(
             else None
         )
         dispatch_info = ExpertLocationDispatchInfo.init_new(layer_id=moe.layer_id)
-        if (
-            not moe.is_hash
-            and getattr(moe.gate, "e_score_correction_bias_vl", None) is not None
-        ):
+        from hcu_sglang.multimodal.dsv41.vl_routing import batch_uses_vl_routing
+
+        if not moe.is_hash and batch_uses_vl_routing(moe.gate, forward_batch):
             from hcu_sglang.multimodal.dsv41.vl_routing import vision_topk
 
             topk_output = vision_topk(

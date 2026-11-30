@@ -26,6 +26,12 @@ from hcu_sglang.models.deepseek.deepseek_v2.methods import moe_graph as G
 import sglang.srt.models.deepseek_v2 as N0
 
 
+def _batch_uses_vl_routing(gate, forward_batch) -> bool:
+    from hcu_sglang.multimodal.dsv41.vl_routing import batch_uses_vl_routing
+
+    return batch_uses_vl_routing(gate, forward_batch)
+
+
 def __init__(
     self,
     config: N0.PretrainedConfig,
@@ -428,9 +434,7 @@ def forward(
         if forward_batch is not None
         else None
     )
-    use_vision_topk = self.gate.e_score_correction_bias_vl is not None
-    if use_vision_topk and N0._is_hip:
-        use_vision_topk = N0._hip_moe.batch_has_images(forward_batch)
+    use_vision_topk = _batch_uses_vl_routing(self.gate, forward_batch)
     if not self._enable_a2a_moe:
         if self._can_dual_stream_graph(hidden_states):
             fwd = N0.get_forward()
@@ -679,7 +683,7 @@ def forward_deepep(
     )
 
     if hidden_states.shape[0] > 0:
-        use_vision_topk = self.gate.e_score_correction_bias_vl is not None
+        use_vision_topk = _batch_uses_vl_routing(self.gate, forward_batch)
         expert_location_dispatch_info = (
             N0.ExpertLocationDispatchInfo.init_new(layer_id=self.layer_id)
             if not self.is_nextn else None

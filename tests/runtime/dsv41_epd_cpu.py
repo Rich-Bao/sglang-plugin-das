@@ -422,15 +422,22 @@ class EpdCpuTests(unittest.TestCase):
         Host = type("DeepseekV4ForCausalLM", (torch.nn.Module,), {})
         pp = S(world_size=1, is_last_rank=True)
         calls = []
+        model_cls = next(node for node in body.body if isinstance(node, ast.ClassDef) and node.name == "DeepseekV4Model")
+        model_init = next(node for node in model_cls.body if getattr(node, "name", None) == "__init__")
+        hasher_node = next(node for node in model_init.body if isinstance(node, ast.If) and ast.unparse(node.test) == "self.engram_layout is not None")
+        hasher_code = compile(ast.Module(body=[hasher_node], type_ignores=[]), "actual-engram-constructor", "exec")
 
         class Body(torch.nn.Module):
             start_layer = 0
             end_layer = 1
             layers = []
 
-            def __init__(self, *args, **kwargs):
+            def __init__(self, config, *args, **kwargs):
                 super().__init__()
                 calls.append("lm")
+                self.engram_layout = object()
+                exec(hasher_code, dict(EngramHasher=S(from_config=lambda cfg, layout, **kw: S(**kw)),
+                                       supports_mm=encoder.supports_mm), dict(self=self, config=config))
 
         namespace = dict(nn=torch.nn, torch=torch, NativeDeepseekV4ForCausalLM=Host, _is_hcu=False,
                          _is_hip=False, _is_cuda=False, validate_roles=encoder.validate_roles, supports_mm=encoder.supports_mm,
@@ -440,6 +447,7 @@ class EpdCpuTests(unittest.TestCase):
                          SimpleNamespace=S, ViT=lambda cfg: torch.nn.Identity(), Aligner=lambda cfg: torch.nn.Identity(),
                          LazyValue=lambda fn: fn, DeepseekV4Model=Body, add_prefix=lambda name, prefix: name,
                          ParallelLMHead=lambda *args, **kw: torch.nn.Identity(), channelwise_int8=S(enabled=lambda *args: False),
+                         channelwise_fp8=S(configure_checkpoint=lambda *args: None, enabled=lambda *args: False),
                          LogitsProcessor=lambda cfg: object(), get_attn_tp_context=lambda: S(init_context=lambda *args, **kwargs: None),
                          is_dsa_enable_prefill_cp=lambda: False)
         exec(compile(code, "actual-causal-constructor", "exec"), namespace)
@@ -447,12 +455,18 @@ class EpdCpuTests(unittest.TestCase):
         Host.determine_num_fused_shared_experts = lambda self: None
         for role in ("encoder", "language", "decode"):
             config = S(model_type="deepseek_v41", encoder_only=role == "encoder", language_only=role == "language",
-                       vision_n_layers=1, hidden_size=4, vocab_size=16, tie_word_embeddings=False, q_lora_rank=2)
+                       vision_n_layers=1, image_token_id=9, hidden_size=4, vocab_size=16, tie_word_embeddings=False, q_lora_rank=2)
             owner = Host(config)
             self.assertEqual(owner.model is None, role == "encoder")
             self.assertEqual(owner.vision is None, role != "encoder")
             self.assertEqual(owner.supports_mm_embed, role != "decode")
+            if role != "encoder":
+                self.assertEqual(config.vision_n_layers, 0)
+                self.assertEqual(owner.model.engram_hasher.image_token_id, 9, role)
         self.assertEqual(calls, ["lm", "lm"])
+        for config in (S(model_type="deepseek_v4", vision_n_layers=0),
+                       S(model_type="deepseek_v41", vision_n_layers=0, language_model_only=True)):
+            self.assertIsNone(Body(config).engram_hasher.image_token_id)
         selected_methods = [node for node in cls.body if getattr(node, "name", None) in ("get_input_embeddings", "set_dspark_layers_to_capture", "forward", "post_load_weights", "_prewarm_mhc_kernels", "load_weights", "wants_prefill_autotune", "autotune_prefill_kernels", "precompile_kernels_after_loading")]
         code.body = [code.body[0], *selected_methods]
         exec(compile(code, "actual-causal-lifecycle", "exec"), namespace)

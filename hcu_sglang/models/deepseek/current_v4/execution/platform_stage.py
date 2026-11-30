@@ -176,6 +176,7 @@ class NonCudaDecoderMixin:
                 stats_stream=stats_stream,
                 next=self.local_boundary,
                 world_size=world_size,
+                mode=forward_batch.forward_mode,
                 precomputed=precomputed,
             )
 

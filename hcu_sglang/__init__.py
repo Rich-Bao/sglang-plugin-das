@@ -220,4 +220,6 @@ def register() -> None:
     qwen4_exp.register_hooks()
     from hcu_sglang import speculative_dspark
     speculative_dspark.register_hooks()
+    from hcu_sglang.speculative_vp import dspark as dspark_vp
+    dspark_vp.register_hooks()
     logger.info("[hcu_sglang] optimization hooks registered")

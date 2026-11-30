@@ -19,6 +19,24 @@ from sglang.srt.utils import is_cuda
 from hcu_sglang.utils.detection import is_hcu
 
 
+def batch_uses_vl_routing(gate, forward_batch) -> bool:
+    """Whether this batch's router must take the per-token VL bias.
+
+    Only an extend batch that carries image inputs holds image tokens; for every
+    other batch ``vision_topk`` would select the routed bias on every row, so the
+    ordinary (on HCU, fused) top-k is both equivalent and the validated path.
+    Mirrors the condition the HIP router already applies.
+    """
+    if getattr(gate, "e_score_correction_bias_vl", None) is None:
+        return False
+    if forward_batch is None:
+        return True
+    return (
+        forward_batch.forward_mode.is_extend_without_speculative()
+        and forward_batch.contains_image_inputs()
+    )
+
+
 def _scale_fused_shared_weights(weights, num_fused_shared_experts, scaling_factor):
     # Standard EP replicates the fused shared expert on every rank and all-reduces,
     # so the shared columns carry a 1/ep_size factor.
